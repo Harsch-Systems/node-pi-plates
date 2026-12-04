@@ -10,6 +10,10 @@ const RESPAWN_MIN_MS = 1000;
 const RESPAWN_MAX_MS = 60000;
 const RESPAWN_STABLE_MS = 60000;
 
+// How long a request may wait for the co-process to come back, and how long
+// when_ready() waits for a plate's status to become known, before failing.
+const READY_TIMEOUT_MS = 30000;
+
 // Emits 'start' each time a new co-process is spawned.
 class PlateIO extends EventEmitter {
     constructor () {
@@ -20,6 +24,8 @@ class PlateIO extends EventEmitter {
         this.stopped = false;
         this.respawn_timer = null;
         this.respawn_delay = RESPAWN_MIN_MS;
+        // requests sent while the co-process is restarting, in arrival order
+        this.pending = [];
 
         this.create_process();
     }
@@ -76,9 +82,23 @@ class PlateIO extends EventEmitter {
             rl: readline.createInterface({ input: this.process.stdout }),
             closed: false
         };
-        io.rl.on('close', () => { io.closed = true; });
+        // stdout closes before 'exit' fires: stop taking requests right away,
+        // so ones sent in between wait for the next co-process instead.
+        io.rl.on('close', () => {
+            io.closed = true;
+            if (proc === this.process)
+                this.queue.close();
+        });
 
         this.queue = vasync.queue((task, cb) => this.do_cmd(io, task, cb), 1);
+
+        // requests that arrived while restarting go first, in order
+        const pending = this.pending;
+        this.pending = [];
+        for (const p of pending) {
+            clearTimeout(p.timer);
+            this.queue.push(p.task, p.cb);
+        }
 
         this.emit('start');
     }
@@ -92,6 +112,23 @@ class PlateIO extends EventEmitter {
 
         console.log(`Restarting pi-plates python co-process in ${delay / 1000}s`);
         this.respawn_timer = setTimeout(() => this.create_process(), delay);
+    }
+
+    // Send a request to the co-process. While it is restarting, the request
+    // waits (up to READY_TIMEOUT_MS) for the next co-process to start.
+    send (task, cb) {
+        this.ensure_running();
+        if (!this.queue.closed) {
+            this.queue.push(task, cb);
+            return;
+        }
+
+        const p = {task, cb};
+        p.timer = setTimeout(() => {
+            this.pending.splice(this.pending.indexOf(p), 1);
+            cb({error: 'timed out waiting for pi-plates python co-process to restart'});
+        }, READY_TIMEOUT_MS);
+        this.pending.push(p);
     }
 
     get_execution_count () {
@@ -110,6 +147,13 @@ class PlateIO extends EventEmitter {
         this.respawn_timer = null;
         this.queue.close();
         this.process.kill();
+
+        const pending = this.pending;
+        this.pending = [];
+        for (const p of pending) {
+            clearTimeout(p.timer);
+            setImmediate(() => p.cb({error: 'pi-plates python co-process was stopped'}));
+        }
     }
 
     ensure_running () {
@@ -152,8 +196,12 @@ class PlateIO extends EventEmitter {
 
 let plate_io = new PlateIO();
 
-class BASEplate {
+// Emits 'status' (with the new value) whenever plate_status changes.
+class BASEplate extends EventEmitter {
     constructor (addr, plate_type) {
+        super();
+        // one 'status' listener per request awaiting when_ready()
+        this.setMaxListeners(0);
         this.addr = addr;
         this.plate_type = plate_type;
 
@@ -165,10 +213,49 @@ class BASEplate {
          * 3 = unknown python error
          * 4 = unknown state
          */
-        this.plate_status = 4;
+        this._plate_status = 4;
 
         plate_io.ensure_running();
         this.update_status();
+    }
+
+    get plate_status () {
+        return this._plate_status;
+    }
+
+    set plate_status (status) {
+        if (status === this._plate_status)
+            return;
+        this._plate_status = status;
+        this.emit('status', status);
+    }
+
+    // Calls cb() once plate_status is known (not 4), or cb(err) if it is
+    // still unknown after timeout_ms. Always calls back asynchronously.
+    // Returns a function that cancels the wait without calling cb.
+    when_ready (cb, timeout_ms = READY_TIMEOUT_MS) {
+        if (this.plate_status != 4) {
+            const immediate = setImmediate(cb);
+            return () => clearImmediate(immediate);
+        }
+
+        const on_status = (status) => {
+            if (status == 4)
+                return;
+            cancel();
+            cb();
+        };
+        const timer = setTimeout(() => {
+            cancel();
+            cb(new Error('timed out waiting for plate status'));
+        }, timeout_ms);
+        const cancel = () => {
+            clearTimeout(timer);
+            this.removeListener('status', on_status);
+        };
+
+        this.on('status', on_status);
+        return cancel;
     }
 
     // Updates this.plate_status.
@@ -211,13 +298,7 @@ class BASEplate {
         obj['plate_type'] = this.plate_type;
         obj['addr'] = this.addr;
 
-        plate_io.ensure_running();
-        if (plate_io.queue.closed) {
-            // co-process is restarting
-            setImmediate(() => receive_cb({error: 'pi-plates python co-process is not running'}));
-        } else {
-            plate_io.queue.push(obj, receive_cb);
-        }
+        plate_io.send(obj, receive_cb);
     }
 
     shutdown () {
